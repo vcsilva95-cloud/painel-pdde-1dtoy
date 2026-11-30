@@ -129,8 +129,45 @@ def _resolver(caso, etapa, volume, abertura, cortes):
                 ute1_mw=float(x[2]), ute2_mw=float(x[3]), deficit_mw=float(x[8:].sum()))
 
 
+def validar_aberturas_cobre(dados, etapas):
+    colunas = ["estagio", "abertura", "afluencia_m3s", "carga_mw"]
+    faltam = set(colunas) - set(dados.columns)
+    if faltam:
+        raise ValueError("Tabela de aberturas: faltam " + ", ".join(sorted(faltam)) + ".")
+    tabela = dados[colunas].copy()
+    for c in colunas:
+        tabela[c] = pd.to_numeric(tabela[c], errors="raise")
+    if tabela.empty or not np.isfinite(tabela.to_numpy(dtype=float)).all():
+        raise ValueError("Tabela de aberturas vazia ou com valores não finitos.")
+    for c in ("estagio", "abertura"):
+        if ((tabela[c] < 0) | (tabela[c] % 1 != 0) | (tabela[c] > 2147483647)).any():
+            raise ValueError(f"{c}: use identificadores inteiros não negativos.")
+        tabela[c] = tabela[c].astype(int)
+    if (tabela["carga_mw"] < 0).any():
+        raise ValueError("A carga não pode ser negativa.")
+    if tabela.duplicated(["estagio", "abertura"]).any():
+        raise ValueError("Há aberturas duplicadas no mesmo estágio.")
+    esperados = {e["id"] for e in etapas}
+    encontrados = set(tabela["estagio"])
+    if encontrados != esperados:
+        raise ValueError(f"Estágios ausentes: {sorted(esperados - encontrados)}; "
+                         f"estágios inesperados: {sorted(encontrados - esperados)}.")
+    for estagio, grupo in tabela.groupby("estagio"):
+        ids = sorted(grupo["abertura"])
+        if ids[0] not in (0, 1) or ids != list(range(ids[0], ids[0] + len(ids))):
+            raise ValueError(f"Estágio {estagio}: índices de abertura devem ser consecutivos, desde 0 ou 1.")
+    if "probabilidade" in dados:
+        p = pd.to_numeric(dados["probabilidade"], errors="raise").to_numpy(dtype=float)
+        esperado = 1 / tabela.groupby("estagio")["abertura"].transform("size").to_numpy()
+        if not np.allclose(p, esperado, rtol=0, atol=1e-10):
+            raise ValueError("Este modelo aceita apenas aberturas equiprováveis por estágio.")
+    ordem = {e["id"]: i for i, e in enumerate(etapas)}
+    return (tabela.assign(_ordem=tabela["estagio"].map(ordem))
+            .sort_values(["_ordem", "abertura"]).drop(columns="_ordem").reset_index(drop=True))
+
+
 def executar_pdde(pasta=None, *, n_iter=None, n_forward=None, n_sim=None,
-                  seed=None, n_aberturas=None):
+                  seed=None, n_aberturas=None, aberturas_cobre=None):
     caso = carregar_1dtoy(pasta)
     etapas = caso["etapas"]
     T = len(etapas)
@@ -152,7 +189,19 @@ def executar_pdde(pasta=None, *, n_iter=None, n_forward=None, n_sim=None,
         return list(zip(a.tolist(), d.tolist()))
 
     inicio = perf_counter()
-    aberturas = [sortear(e, n, rng_ab) for e, n in zip(etapas, quantidades)]
+    if aberturas_cobre is None:
+        tabela_ab = pd.DataFrame([
+            dict(estagio=e["id"], abertura=j, afluencia_m3s=a, carga_mw=d)
+            for e, n in zip(etapas, quantidades)
+            for j, (a, d) in enumerate(sortear(e, n, rng_ab), start=1)
+        ])
+        origem_aberturas = "Sorteio da PDDE"
+    else:
+        tabela_ab = validar_aberturas_cobre(aberturas_cobre, etapas)
+        origem_aberturas = "Arquivo de aberturas do COBRE"
+    aberturas = [list(tabela_ab.loc[tabela_ab["estagio"].eq(e["id"]),
+                                   ["afluencia_m3s", "carga_mw"]].itertuples(index=False, name=None))
+                 for e in etapas]
     cortes = [[] for _ in range(T + 1)]
     historico = []
     n_pl_treino = 0
@@ -203,13 +252,9 @@ def executar_pdde(pasta=None, *, n_iter=None, n_forward=None, n_sim=None,
     tempo_sim = perf_counter() - inicio
 
     simulacao = pd.DataFrame(resultados)
-    tabela_ab = pd.DataFrame([
-        dict(estagio=e["id"], abertura=j, afluencia_m3s=a, carga_mw=d)
-        for e, opcoes in zip(etapas, aberturas)
-        for j, (a, d) in enumerate(opcoes, start=1)
-    ])
     return dict(nome="1dtoy | PDDE UFJF", convergencia=pd.DataFrame(historico),
-                simulacao=simulacao, aberturas=tabela_ab, cortes=cortes, n_iter=n_iter,
+                simulacao=simulacao, aberturas=tabela_ab, origem_aberturas=origem_aberturas,
+                cortes=cortes, n_iter=n_iter,
                 n_forward=n_forward, n_trajetorias_treino=n_iter*n_forward, n_sim=n_sim,
                 n_pl_treino=n_pl_treino, n_pl_simulacao=len(resultados),
                 tempo_treino_s=tempo_treino, tempo_simulacao_s=tempo_sim,
