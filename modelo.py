@@ -8,6 +8,7 @@ from time import perf_counter
 import numpy as np
 import pandas as pd
 from scipy.optimize import linprog
+from pysddp_adapter import treinar
 
 # Parametros de rede da versao anterior do painel, embutidos sem novos JSONs.
 VOLUME = (0.0, 1000.0)  # hm3
@@ -31,6 +32,8 @@ def carregar_1dtoy(pasta=None):
         caminho = raiz / nome
         if not caminho.is_file():
             caminho = raiz / "scenarios" / nome
+        if not caminho.is_file() and (raiz / nome.replace(".csv", " (1).csv")).is_file():
+            caminho = raiz / nome.replace(".csv", " (1).csv")
         with caminho.open(encoding="utf-8-sig") as arquivo:
             separador = ";" if ";" in arquivo.readline() else ","
         df = pd.read_csv(caminho, sep=separador, encoding="utf-8-sig")
@@ -131,114 +134,64 @@ def _resolver(caso, etapa, volume, abertura, cortes):
 
 def validar_aberturas_cobre(dados, etapas):
     colunas = ["estagio", "abertura", "afluencia_m3s", "carga_mw"]
-    faltam = set(colunas) - set(dados.columns)
-    if faltam:
-        raise ValueError("Tabela de aberturas: faltam " + ", ".join(sorted(faltam)) + ".")
-    tabela = dados[colunas].copy()
-    for c in colunas:
-        tabela[c] = pd.to_numeric(tabela[c], errors="raise")
+    if not set(colunas).issubset(dados):
+        raise ValueError("Informe estagio, abertura, afluencia_m3s e carga_mw.")
+    tabela = dados[colunas].apply(pd.to_numeric, errors="raise")
     if tabela.empty or not np.isfinite(tabela.to_numpy(dtype=float)).all():
-        raise ValueError("Tabela de aberturas vazia ou com valores não finitos.")
+        raise ValueError("Tabela vazia ou com valores nao finitos.")
     for c in ("estagio", "abertura"):
-        if ((tabela[c] < 0) | (tabela[c] % 1 != 0) | (tabela[c] > 2147483647)).any():
-            raise ValueError(f"{c}: use identificadores inteiros não negativos.")
+        if ((tabela[c] < 0) | (tabela[c] % 1 != 0) | (tabela[c] >= 2**31)).any():
+            raise ValueError(f"{c}: use identificadores inteiros nao negativos.")
         tabela[c] = tabela[c].astype(int)
-    if (tabela["carga_mw"] < 0).any():
-        raise ValueError("A carga não pode ser negativa.")
-    if tabela.duplicated(["estagio", "abertura"]).any():
-        raise ValueError("Há aberturas duplicadas no mesmo estágio.")
-    esperados = {e["id"] for e in etapas}
-    encontrados = set(tabela["estagio"])
+    if tabela.duplicated(["estagio", "abertura"]).any() or (tabela.carga_mw < 0).any():
+        raise ValueError("Abertura duplicada no mesmo estagio ou carga negativa.")
+    esperados = {e["id"]: e["aberturas"] for e in etapas}
+    encontrados = tabela.groupby("estagio").size().to_dict()
     if encontrados != esperados:
-        raise ValueError(f"Estágios ausentes: {sorted(esperados - encontrados)}; "
-                         f"estágios inesperados: {sorted(encontrados - esperados)}.")
-    for estagio, grupo in tabela.groupby("estagio"):
-        ids = sorted(grupo["abertura"])
-        if ids[0] not in (0, 1) or ids != list(range(ids[0], ids[0] + len(ids))):
-            raise ValueError(f"Estágio {estagio}: índices de abertura devem ser consecutivos, desde 0 ou 1.")
+        raise ValueError(f"Contagens por estagio diferentes do 1dtoy: {encontrados}; esperado {esperados}.")
     if "probabilidade" in dados:
-        p = pd.to_numeric(dados["probabilidade"], errors="raise").to_numpy(dtype=float)
-        esperado = 1 / tabela.groupby("estagio")["abertura"].transform("size").to_numpy()
-        if not np.allclose(p, esperado, rtol=0, atol=1e-10):
-            raise ValueError("Este modelo aceita apenas aberturas equiprováveis por estágio.")
+        pesos = pd.to_numeric(dados.probabilidade, errors="raise").to_numpy()
+        if not np.allclose(pesos, 1 / tabela.estagio.map(esperados).to_numpy(), rtol=0, atol=1e-10):
+            raise ValueError("O adaptador aceita apenas aberturas equiprovaveis por estagio.")
     ordem = {e["id"]: i for i, e in enumerate(etapas)}
-    return (tabela.assign(_ordem=tabela["estagio"].map(ordem))
-            .sort_values(["_ordem", "abertura"]).drop(columns="_ordem").reset_index(drop=True))
+    return tabela.assign(_ordem=tabela.estagio.map(ordem)).sort_values(
+        ["_ordem", "abertura"]).drop(columns="_ordem").reset_index(drop=True)
 
 
 def executar_pdde(pasta=None, *, n_iter=None, n_forward=None, n_sim=None,
-                  seed=None, n_aberturas=None, aberturas_cobre=None):
+                  seed=None, aberturas_cobre=None):
     caso = carregar_1dtoy(pasta)
     etapas = caso["etapas"]
-    T = len(etapas)
-    n_iter = int(caso["n_iter"] if n_iter is None else n_iter)
-    n_forward = int(caso["n_forward"] if n_forward is None else n_forward)
-    n_sim = int(caso["n_sim"] if n_sim is None else n_sim)
-    seed = int(caso["seed"] if seed is None else seed)
-    quantidades = [e["aberturas"] if n_aberturas is None else int(n_aberturas) for e in etapas]
+    n_iter, n_forward, n_sim, seed = [int(caso[k] if v is None else v) for k, v in
+        zip(("n_iter", "n_forward", "n_sim", "seed"), (n_iter, n_forward, n_sim, seed))]
+    quantidades = [e["aberturas"] for e in etapas]
     if min(n_iter, n_forward, n_sim, *quantidades) < 1 or seed < 0:
         raise ValueError("Use contagens positivas e uma semente nao negativa.")
-    rng_ab, rng_fw, rng_sim = [
-        np.random.default_rng(s) for s in np.random.SeedSequence(seed).spawn(3)
-    ]
+    rng_ab, rng_fw, rng_sim = [np.random.default_rng(s) for s in np.random.SeedSequence(seed).spawn(3)]
 
     def sortear(e, n, rng):
-        # Amostras normais independentes; negativos sao ajustados para zero.
-        a = np.maximum(0, rng.normal(*e["aflu"], size=n))
-        d = np.maximum(0, rng.normal(*e["carga"], size=n))
-        return list(zip(a.tolist(), d.tolist()))
+        return list(zip(rng.normal(*e["aflu"], size=n),
+                        np.maximum(0, rng.normal(*e["carga"], size=n))))
 
     inicio = perf_counter()
     if aberturas_cobre is None:
-        tabela_ab = pd.DataFrame([
-            dict(estagio=e["id"], abertura=j, afluencia_m3s=a, carga_mw=d)
-            for e, n in zip(etapas, quantidades)
-            for j, (a, d) in enumerate(sortear(e, n, rng_ab), start=1)
-        ])
-        origem_aberturas = "Sorteio da PDDE"
+        origem = "Sorteio simples da PDDE"
+        tabela = pd.DataFrame([dict(estagio=e["id"], abertura=j, afluencia_m3s=a, carga_mw=d)
+                              for e, n in zip(etapas, quantidades)
+                              for j, (a, d) in enumerate(sortear(e, n, rng_ab), 1)])
     else:
-        tabela_ab = validar_aberturas_cobre(aberturas_cobre, etapas)
-        origem_aberturas = "Arquivo de aberturas do COBRE"
-    aberturas = [list(tabela_ab.loc[tabela_ab["estagio"].eq(e["id"]),
-                                   ["afluencia_m3s", "carga_mw"]].itertuples(index=False, name=None))
-                 for e in etapas]
-    cortes = [[] for _ in range(T + 1)]
-    historico = []
-    n_pl_treino = 0
+        origem = "Tabela de treinamento do COBRE"
+        tabela = validar_aberturas_cobre(aberturas_cobre, etapas)
+    linhas = [tabela.loc[tabela.estagio == e["id"]] for e in etapas]
+    aberturas = [list(g[["afluencia_m3s", "carga_mw"]].itertuples(index=False, name=None)) for g in linhas]
+    ids = [g.abertura.tolist() for g in linhas]
 
-    def resolver(t, volume, abertura):
-        return _resolver(caso, etapas[t], volume, abertura, cortes[t + 1])
+    def resolver(t, volume, abertura, cortes):
+        futuro = [(c["Coefs"][0], c["Termo_Indep"]) for c in cortes if c["Estagio"] == t + 1]
+        return _resolver(caso, etapas[t], volume, abertura, futuro)
 
-    for it in range(1, n_iter + 1):
-        estados = [[] for _ in etapas]
-        custos_forward = []
-
-        # FORWARD: sorteia trajetorias e guarda os volumes visitados.
-        for _ in range(n_forward):
-            volume, custo = caso["volume_inicial"], 0.0
-            for t, opcoes in enumerate(aberturas):
-                estados[t].append(volume)
-                r = resolver(t, volume, opcoes[rng_fw.integers(len(opcoes))])
-                n_pl_treino += 1
-                volume = r["volume_final_hm3"]
-                custo += r["custo_estagio"]
-            custos_forward.append(custo)
-
-        # BACKWARD: resolve todas as aberturas para cada volume visitado.
-        for t in range(T - 1, 0, -1):
-            for volume in estados[t]:
-                respostas = [resolver(t, volume, a) for a in aberturas[t]]
-                n_pl_treino += len(respostas)
-                valor = float(np.mean([r["objetivo"] for r in respostas]))
-                beta = float(np.mean([r["dual_volume"] for r in respostas]))
-                cortes[t].append((beta, valor - beta * volume))
-
-        raiz = [resolver(0, caso["volume_inicial"], a) for a in aberturas[0]]
-        n_pl_treino += len(raiz)
-        historico.append(dict(iteracao=it,
-                              limite_inferior=float(np.mean([r["objetivo"] for r in raiz])),
-                              custo_forward_medio=float(np.mean(custos_forward))))
-
+    zinf, zsup, cortes, n_pl, caminhos = treinar(aberturas, caso["volume_inicial"],
+                                               n_iter, n_forward, rng_fw, resolver)
     tempo_treino = perf_counter() - inicio
     inicio = perf_counter()
     amostras = [sortear(e, n_sim, rng_sim) for e in etapas]
@@ -246,17 +199,19 @@ def executar_pdde(pasta=None, *, n_iter=None, n_forward=None, n_sim=None,
     for s in range(n_sim):
         volume = caso["volume_inicial"]
         for t, e in enumerate(etapas):
-            r = resolver(t, volume, amostras[t][s])
-            resultados.append(dict(simulacao=s+1, estagio=e["id"], data=e["data"], **r))
-            volume = r["volume_final_hm3"]
+            res = resolver(t, volume, amostras[t][s], cortes)
+            resultados.append(dict(simulacao=s+1, estagio=e["id"], data=e["data"], **res))
+            volume = res["volume_final_hm3"]
     tempo_sim = perf_counter() - inicio
-
     simulacao = pd.DataFrame(resultados)
-    return dict(nome="1dtoy | PDDE UFJF", convergencia=pd.DataFrame(historico),
-                simulacao=simulacao, aberturas=tabela_ab, origem_aberturas=origem_aberturas,
-                cortes=cortes, n_iter=n_iter,
-                n_forward=n_forward, n_trajetorias_treino=n_iter*n_forward, n_sim=n_sim,
-                n_pl_treino=n_pl_treino, n_pl_simulacao=len(resultados),
-                tempo_treino_s=tempo_treino, tempo_simulacao_s=tempo_sim,
-                tempo_s=tempo_treino+tempo_sim, custo_medio_total=float(
-                    simulacao.groupby("simulacao")["custo_estagio"].sum().mean()))
+    trajetorias = pd.DataFrame([
+        dict(iteracao=i, trajetoria=j, estagio=etapas[t]["id"], abertura=ids[t][idx])
+        for i, rondas in enumerate(caminhos, 1) for j, traj in enumerate(rondas, 1)
+        for t, idx in enumerate(traj)])
+    return dict(nome="1dtoy | PDDE UFJF (PySDDP)", convergencia=pd.DataFrame(dict(
+                    iteracao=range(1, n_iter+1), limite_inferior=zinf, custo_forward_medio=zsup)),
+                simulacao=simulacao, aberturas=tabela, origem_aberturas=origem, trajetorias_forward=trajetorias,
+                cortes=cortes, n_iter=n_iter, n_forward=n_forward, n_trajetorias_treino=n_iter*n_forward,
+                n_sim=n_sim, n_pl_treino=n_pl, n_pl_simulacao=len(resultados), tempo_treino_s=tempo_treino,
+                tempo_simulacao_s=tempo_sim, tempo_s=tempo_treino+tempo_sim,
+                custo_medio_total=float(simulacao.groupby("simulacao").custo_estagio.sum().mean()))

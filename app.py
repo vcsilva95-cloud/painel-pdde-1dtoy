@@ -325,7 +325,7 @@ st.title("1dtoy | Comparação de PDDE")
 st.caption("Despacho hidrotérmico com uma UHE, duas UTEs e uma barra.")
 
 try:
-    from modelo import carregar_1dtoy, executar_pdde
+    from modelo import carregar_1dtoy, executar_pdde, validar_aberturas_cobre
 
     caso = carregar_1dtoy(pasta_caso())
     erro_ufjf = None
@@ -352,10 +352,8 @@ with st.sidebar:
         seed = st.number_input(
             "Semente", min_value=0, value=int(caso.get("seed", 42)), step=1,
         )
-        manter_aberturas = st.checkbox("Usar aberturas do stages.json", value=True)
-        aberturas = st.number_input(
-            "Aberturas por estágio, se substituir", min_value=1, value=10, step=1
-        )
+        usar_cobre = st.radio("Usar mesmas aberturas do modelo COBRE?", ("Não", "Sim"), horizontal=True,
+                             help="Não: sorteia a quantidade de stages.json. Sim: usa as aberturas importadas.")
         executar_ufjf = st.form_submit_button("Executar PDDE UFJF")
         executar_oficial = st.form_submit_button(
             "Executar COBRE oficial", disabled=COBRE is None
@@ -363,10 +361,13 @@ with st.sidebar:
 
     st.caption("Esses parâmetros não alteram os resultados importados do COBRE.")
 
-n_aberturas = None if manter_aberturas else int(aberturas)
-
 if executar_ufjf and erro_ufjf is None:
     try:
+        tabela = None
+        if usar_cobre == "Sim":
+            tabela = (st.session_state.get("cobre_resultado") or {}).get("aberturas_treino")
+            if tabela is None:
+                raise ValueError("Carregue na aba COBRE as aberturas físicas de treinamento da mesma rodada.")
         with st.spinner("Treinando a política e simulando o 1dtoy..."):
             st.session_state["ufjf_resultado"] = executar_pdde(
                 pasta_caso(),
@@ -374,7 +375,7 @@ if executar_ufjf and erro_ufjf is None:
                 n_forward=int(n_forward),
                 n_sim=int(n_sim),
                 seed=int(seed),
-                n_aberturas=n_aberturas,
+                aberturas_cobre=tabela,
             )
     except Exception as erro:
         st.session_state.pop("ufjf_resultado", None)
@@ -384,7 +385,7 @@ if executar_oficial:
     try:
         with st.spinner("Executando o COBRE oficial..."):
             st.session_state["cobre_resultado"] = rodar_cobre(
-                int(n_iter), int(n_forward), int(n_sim), int(seed), n_aberturas
+                int(n_iter), int(n_forward), int(n_sim), int(seed), None
             )
     except subprocess.TimeoutExpired:
         st.session_state.pop("cobre_resultado", None)
@@ -452,8 +453,11 @@ with aba_ufjf:
                 color_discrete_sequence=CORES,
             ))
 
+        st.caption(f"Origem das aberturas: {ufjf['origem_aberturas']}.")
         with st.expander("Aberturas de treinamento"):
             st.dataframe(ufjf["aberturas"], hide_index=True, use_container_width=True)
+            st.write("Trajetórias forward sorteadas")
+            st.dataframe(ufjf["trajetorias_forward"], hide_index=True, use_container_width=True)
         with st.expander("Resultados médios por estágio"):
             st.dataframe(medias.round(3), hide_index=True, use_container_width=True)
 
@@ -486,6 +490,8 @@ with aba_cobre:
                 "Opcional: simulation/scenario_summary.parquet",
                 type=["parquet"], key="resumo_cenarios",
             )
+            arq_a = st.file_uploader("Aberturas físicas de treinamento (opcional)", type=["csv", "parquet"],
+                                     help="Para o modo Sim: estagio, abertura, afluencia_m3s, carga_mw.")
             importar = st.form_submit_button("Carregar resultados do COBRE")
 
         if importar:
@@ -495,13 +501,21 @@ with aba_cobre:
                         "Selecione os dois metadata.json, um da pasta training "
                         "e outro da pasta simulation."
                     )
-                st.session_state["cobre_resultado"] = importar_cobre(
+                resultado = importar_cobre(
                     arq_t.getvalue(),
                     arq_s.getvalue(),
                     arq_c.getvalue() if arq_c is not None else None,
                     arq_r.getvalue() if arq_r is not None else None,
                     "Arquivos importados de uma execução externa",
                 )
+                if arq_a is not None:
+                    if erro_ufjf is not None:
+                        raise ValueError(f"Não foi possível validar contra o 1dtoy: {erro_ufjf}")
+                    buffer = io.BytesIO(arq_a.getvalue())
+                    dados = pd.read_parquet(buffer) if arq_a.name.lower().endswith(".parquet") else pd.read_csv(buffer)
+                    resultado["aberturas_treino"] = validar_aberturas_cobre(dados, caso["etapas"])
+                    resultado["arquivo_aberturas"] = arq_a.name
+                st.session_state["cobre_resultado"] = resultado
                 st.success("Resultados do COBRE carregados.")
             except Exception as erro:
                 st.session_state.pop("cobre_resultado", None)
@@ -583,7 +597,7 @@ with aba_comp:
 
     st.markdown(
         """
-        **PDDE UFJF:** implementação didática em Python/SciPy, com aberturas
+        **PDDE UFJF:** rotina didática do PySDDP adaptada ao 1dtoy, com aberturas
         fixas no treinamento e cortes de custo futuro no backward.
 
         **COBRE:** usa os resultados da execução real. A mesma semente não
