@@ -1,4 +1,4 @@
-"""PDDE didatica para o caso 1dtoy e o app Streamlit existente."""
+"""PDDE didática para o caso 1dtoy e o app Streamlit existente."""
 
 import json
 from datetime import date
@@ -10,7 +10,7 @@ import pandas as pd
 from scipy.optimize import linprog
 from pysddp_adapter import treinar
 
-# Parametros de rede da versao anterior do painel, embutidos sem novos JSONs.
+# Parâmetros de rede da versão anterior do painel, embutidos sem novos JSONs.
 VOLUME = (0.0, 1000.0)  # hm3
 Q_MAX = 50.0            # m3/s
 G_H_MAX = 50.0          # MW
@@ -29,14 +29,17 @@ def carregar_1dtoy(pasta=None):
         return json.loads((raiz / nome).read_text(encoding="utf-8-sig"))
 
     def ler_stats(nome, entidade, media, desvio, ids, entidade_id=None):
-        caminho = raiz / nome
-        if not caminho.is_file():
-            caminho = raiz / "scenarios" / nome
-        if not caminho.is_file() and (raiz / nome.replace(".csv", " (1).csv")).is_file():
-            caminho = raiz / nome.replace(".csv", " (1).csv")
-        with caminho.open(encoding="utf-8-sig") as arquivo:
-            separador = ";" if ";" in arquivo.readline() else ","
-        df = pd.read_csv(caminho, sep=separador, encoding="utf-8-sig")
+        candidatos = [p / n for p in (raiz, raiz / "scenarios")
+                      for n in (nome.replace(".csv", ".parquet"), nome, nome.replace(".csv", " (1).csv"))]
+        caminho = next((p for p in candidatos if p.is_file()), None)
+        if caminho is None:
+            raise FileNotFoundError(f"Não foram encontradas as estatísticas de {nome} (CSV ou Parquet).")
+        if caminho.suffix == ".parquet":
+            df = pd.read_parquet(caminho, engine="pyarrow")
+        else:
+            with caminho.open(encoding="utf-8-sig") as arquivo:
+                separador = ";" if ";" in arquivo.readline() else ","
+            df = pd.read_csv(caminho, sep=separador, encoding="utf-8-sig")
         df.columns = df.columns.str.strip()
         colunas = [entidade, "stage_id", media, desvio]
         faltantes = [c for c in colunas if c not in df.columns]
@@ -47,20 +50,20 @@ def carregar_1dtoy(pasta=None):
         if entidade_id is not None:
             df = df.loc[df[entidade] == entidade_id]
         if df[entidade].nunique() != 1:
-            raise ValueError(f"{nome}: deve haver dados de uma unica entidade do 1dtoy.")
+            raise ValueError(f"{nome}: deve haver dados de uma única entidade do 1dtoy.")
         df = df.set_index("stage_id", verify_integrity=True).reindex(ids)
         valores = df[[media, desvio]].to_numpy(dtype=float)
         if not np.isfinite(valores).all() or (valores[:, 1] < 0).any():
-            raise ValueError(f"{nome}: confira os estagios e os desvios no CSV.")
+            raise ValueError(f"{nome}: confira os estágios e os desvios no CSV.")
         return valores
 
     temporal = ler_json("stages.json")
     estagios = sorted(temporal["stages"], key=lambda e: e["start_date"])
     if not estagios or any(len(e["blocks"]) != 1 for e in estagios):
-        raise ValueError("O 1dtoy precisa de um bloco de carga por estagio.")
+        raise ValueError("O 1dtoy precisa de um bloco de carga por estágio.")
     ids = [e["id"] for e in estagios]
     if len(set(ids)) != len(ids):
-        raise ValueError("Ha IDs de estagio duplicados em stages.json.")
+        raise ValueError("Há IDs de estágio duplicados em stages.json.")
     inicial, = ler_json("initial_conditions.json")["storage"]
     pen = ler_json("penalties.json")
     cfg = ler_json("config.json")
@@ -77,7 +80,7 @@ def carregar_1dtoy(pasta=None):
                            aflu=aflu[i], carga=carga[i]))
     seg = pen["bus"]["deficit_segments"]
     if not seg or seg[-1].get("depth_mw") is not None:
-        raise ValueError("A ultima faixa de deficit em penalties.json deve ser ilimitada (null).")
+        raise ValueError("A última faixa de déficit em penalties.json deve ser ilimitada (null).")
     return dict(etapas=etapas, volume_inicial=float(inicial["value_hm3"]), pen=pen,
                 n_iter=next((int(r["limit"]) for r in tr.get("stopping_rules", [])
                              if r.get("type") == "iteration_limit"), 128),
@@ -121,7 +124,7 @@ def _resolver(caso, etapa, volume, abertura, cortes):
     sol = linprog(objetivo, A_ub=ub, b_ub=rhs, A_eq=eq,
                   b_eq=[carga, volume + k * aflu], bounds=limites, method="highs")
     if not sol.success:
-        raise RuntimeError(f"Estagio {etapa['id']}: {sol.message}")
+        raise RuntimeError(f"Estágio {etapa['id']}: {sol.message}")
 
     x = sol.x
     return dict(objetivo=float(sol.fun), dual_volume=float(sol.eqlin.marginals[1]),
@@ -135,24 +138,24 @@ def _resolver(caso, etapa, volume, abertura, cortes):
 def validar_aberturas_cobre(dados, etapas):
     colunas = ["estagio", "abertura", "afluencia_m3s", "carga_mw"]
     if not set(colunas).issubset(dados):
-        raise ValueError("Informe estagio, abertura, afluencia_m3s e carga_mw.")
+        raise ValueError("Informe as colunas estagio, abertura, afluencia_m3s e carga_mw.")
     tabela = dados[colunas].apply(pd.to_numeric, errors="raise")
     if tabela.empty or not np.isfinite(tabela.to_numpy(dtype=float)).all():
-        raise ValueError("Tabela vazia ou com valores nao finitos.")
+        raise ValueError("Tabela vazia ou com valores não finitos.")
     for c in ("estagio", "abertura"):
         if ((tabela[c] < 0) | (tabela[c] % 1 != 0) | (tabela[c] >= 2**31)).any():
-            raise ValueError(f"{c}: use identificadores inteiros nao negativos.")
+            raise ValueError(f"{c}: use identificadores inteiros não negativos.")
         tabela[c] = tabela[c].astype(int)
     if tabela.duplicated(["estagio", "abertura"]).any() or (tabela.carga_mw < 0).any():
-        raise ValueError("Abertura duplicada no mesmo estagio ou carga negativa.")
+        raise ValueError("Abertura duplicada no mesmo estágio ou carga negativa.")
     esperados = {e["id"]: e["aberturas"] for e in etapas}
     encontrados = tabela.groupby("estagio").size().to_dict()
     if encontrados != esperados:
-        raise ValueError(f"Contagens por estagio diferentes do 1dtoy: {encontrados}; esperado {esperados}.")
+        raise ValueError(f"Contagens por estágio diferentes do 1dtoy: {encontrados}; esperado {esperados}.")
     if "probabilidade" in dados:
         pesos = pd.to_numeric(dados.probabilidade, errors="raise").to_numpy()
         if not np.allclose(pesos, 1 / tabela.estagio.map(esperados).to_numpy(), rtol=0, atol=1e-10):
-            raise ValueError("O adaptador aceita apenas aberturas equiprovaveis por estagio.")
+            raise ValueError("O adaptador aceita apenas aberturas equiprováveis por estágio.")
     ordem = {e["id"]: i for i, e in enumerate(etapas)}
     return tabela.assign(_ordem=tabela.estagio.map(ordem)).sort_values(
         ["_ordem", "abertura"]).drop(columns="_ordem").reset_index(drop=True)
@@ -166,7 +169,7 @@ def executar_pdde(pasta=None, *, n_iter=None, n_forward=None, n_sim=None,
         zip(("n_iter", "n_forward", "n_sim", "seed"), (n_iter, n_forward, n_sim, seed))]
     quantidades = [e["aberturas"] for e in etapas]
     if min(n_iter, n_forward, n_sim, *quantidades) < 1 or seed < 0:
-        raise ValueError("Use contagens positivas e uma semente nao negativa.")
+        raise ValueError("Use contagens positivas e uma semente não negativa.")
     rng_ab, rng_fw, rng_sim = [np.random.default_rng(s) for s in np.random.SeedSequence(seed).spawn(3)]
 
     def sortear(e, n, rng):
